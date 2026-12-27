@@ -26,7 +26,7 @@ def ticket(seq, kind="normal", cpus=4, state="waiting"):
 
 class Admission(unittest.TestCase):
     def admit(self, *tickets, turn=0):
-        return cpu.admit(list(tickets), 8, turn)
+        return set(cpu.admit(list(tickets), 8, turn))
 
     def test_two_builds_run_and_the_third_waits(self):
         self.assertEqual(self.admit(ticket(1), ticket(2), ticket(3)), {1, 2})
@@ -37,6 +37,17 @@ class Admission(unittest.TestCase):
     def test_a_small_task_does_not_overtake_a_large_one(self):
         self.assertEqual(
             self.admit(ticket(1, state="running"), ticket(2, cpus=6), ticket(3, cpus=2)), set())
+
+    def test_a_flexible_task_takes_what_is_left(self):
+        flexible = [dict(ticket(seq), min=2) for seq in (2, 3)]
+        busy = ticket(1, cpus=6, state="running")
+        self.assertEqual(cpu.admit([busy, *flexible], 8, 0), {2: 2})
+        self.assertEqual(cpu.admit(flexible, 8, 0), {2: 4, 3: 4})
+        self.assertEqual(cpu.admit([dict(busy, cpus=2), *flexible], 8, 0), {2: 4, 3: 2})
+
+    def test_a_flexible_task_waits_below_its_minimum(self):
+        self.assertEqual(
+            self.admit(ticket(1, cpus=7, state="running"), dict(ticket(2), min=2)), set())
 
     def test_only_one_long_task_runs_and_builds_pass_the_next(self):
         self.assertEqual(
@@ -160,13 +171,22 @@ class Processes(unittest.TestCase):
     def test_waiting_task_starts_after_release(self):
         first, up, go = self.hold("a", "--cpus", "6")
         self.wait_for(up.exists, "first did not start")
-        second, up2, go2 = self.hold("b")
+        second, up2, go2 = self.hold("b", "--cpus", "4")
         self.wait_for(lambda: "排队" in self.run_tool("status")[1], "second is not queued")
         self.assertFalse(up2.exists())
         go.unlink()
         self.wait_for(up2.exists, "second did not start")
         go2.unlink()
         self.assertEqual((first.wait(20), second.wait(20)), (0, 0))
+
+    def test_default_task_starts_with_two_cores_and_limits_its_command(self):
+        _, up, _ = self.hold("a", "--cpus", "6")
+        self.wait_for(up.exists, "holder did not start")
+        show = "echo $CARGO_BUILD_JOBS $CPU_QUEUE_CPUS"
+        code, out, _ = self.run_tool("run", "--max-wait", "10", "--", "sh", "-c", show)
+        self.assertEqual((code, out), (0, "2 2\n"))
+        code, _, _ = self.run_tool("run", "--cpus", "4", "--max-wait", "0.3", "--", "true")
+        self.assertEqual(code, 75)
 
     def test_max_wait_gives_up_without_running(self):
         _, up, _ = self.hold("a", "--cpus", "8")
