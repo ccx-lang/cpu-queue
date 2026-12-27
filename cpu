@@ -27,7 +27,8 @@ STATE = Path(os.environ.get("CPU_QUEUE_DIR") or "/tmp/cpu-queue-%d" % os.getuid(
 VERSION = zlib.crc32(Path(__file__).read_bytes())
 POLL = float(os.environ.get("CPU_QUEUE_POLL") or 1)
 DEFAULT = (2, 4)          # 普通任务没有指定核数时，最少和最多用几个核
-LONG_LIMIT = 4            # 全部长时间测试合计最多用的核数
+LONG_LIMIT = 4            # 一个长时间测试最多用的核数
+LONG_TOTAL = 6            # 全部长时间测试合计最多用的核数，其余留给编译
 STALE = float(os.environ.get("CPU_QUEUE_STALE") or 30)  # 排队者超过这么多秒没有轮询（例如被挂起），暂时不为它保留额度
 REPEAT = 60               # 排队时重复提示的间隔
 REMIND = {"normal": 30 * 60, "long": 30 * 60, "exclusive": 60 * 60}
@@ -51,7 +52,7 @@ def admit(tickets, total, turn):
     if any(t["kind"] == "exclusive" for t in running):
         return {}
     free = total - sum(t["cpus"] for t in running)
-    long_free = LONG_LIMIT - sum(t["cpus"] for t in running if t["kind"] == "long")
+    long_free = LONG_TOTAL - sum(t["cpus"] for t in running if t["kind"] == "long")
     waiting = sorted(
         (t for t in tickets if t["state"] == "waiting"),
         key=lambda t: (t["kind"] == "exclusive" or t["seq"] >= turn, t["seq"]))
@@ -60,7 +61,7 @@ def admit(tickets, total, turn):
         if t["kind"] == "exclusive":
             if not running and not admitted:
                 return {t["seq"]: t["cpus"]}
-            if long_free < LONG_LIMIT:
+            if long_free < LONG_TOTAL:
                 long_free = 0  # 不再放行新的长测试，否则独占任务可能一直等不到
                 continue  # 正在跑的长测试可能还要很久，这段时间不让其余的核闲着
             break
@@ -408,7 +409,7 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     runner = commands.add_parser("run", help="排队，拿到额度后运行命令", **layout)
     kinds = runner.add_mutually_exclusive_group()
-    kinds.add_argument("--long", action="store_true", help="长时间测试：合计最多用 4 核，低优先级")
+    kinds.add_argument("--long", action="store_true", help="长时间测试：合计最多用 6 核，低优先级")
     kinds.add_argument("--exclusive", action="store_true", help="性能测量：独占，等 CPU 空闲后运行")
     runner.add_argument("--cpus", type=int, metavar="核数", help="固定核数，不写时普通任务按空余用 2 到 4，长时间测试用 2，最多 4")
     runner.add_argument("--max-wait", type=float, metavar="秒",
