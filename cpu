@@ -390,6 +390,14 @@ EXAMPLES = """\
   FOO=1 cpu run -- cargo test               环境变量写在 cpu 前面
   cpu run -- sh -c 'make && make check'     多条命令用 sh -c 包起来
   cpu status                                查看正在运行和排队的任务
+  cpu run --cpus 4 -- sh -c 'make -j"$CPU_QUEUE_CPUS"'
+                                            让 make 按分到的核数并行
+
+并行数：
+  CPU_QUEUE_CPUS 是这次实际分到的核数，由 cpu 设置，命令里可以直接读取。
+  cargo、nextest 和 Go 的并行数会自动限制，不用再写。make、ninja、pytest 等要自己传入，
+  外面用单引号，避免变量在 cpu 运行之前就被当前 shell 展开。
+  没有写 --cpus 时可能分到 2 到 4 核，所以不要写死 -j4。
 
 查看文件、git 和几秒内结束的命令不需要排队。
 命令的 stdin、stdout、stderr 和退出状态原样传递，排队提示写到 stderr，以 cpu: 开头。

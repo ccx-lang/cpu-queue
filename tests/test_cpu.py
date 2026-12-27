@@ -165,7 +165,7 @@ class Processes(unittest.TestCase):
         for arguments in (["--help"], ["run", "--help"]):
             code, out, _ = self.run_tool(*arguments)
             self.assertEqual(code, 0)
-            for text in ("cpu run -- cargo test", "--exclusive", "75"):
+            for text in ("cpu run -- cargo test", "--exclusive", "75", "CPU_QUEUE_CPUS"):
                 self.assertIn(text, out)
 
     def test_unwritable_state_is_explained(self):
