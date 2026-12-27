@@ -49,9 +49,21 @@ class Admission(unittest.TestCase):
         self.assertEqual(
             self.admit(ticket(1, cpus=7, state="running"), dict(ticket(2), min=2)), set())
 
-    def test_only_one_long_task_runs_and_builds_pass_the_next(self):
+    def test_long_tasks_share_four_cores_and_builds_pass_the_next(self):
+        running = ticket(1, "long", 2, "running")
         self.assertEqual(
-            self.admit(ticket(1, "long", 2, "running"), ticket(2, "long", 2), ticket(3)), {3})
+            self.admit(running, ticket(2, "long", 2), ticket(3, "long", 2), ticket(4)), {2, 4})
+        self.assertEqual(self.admit(ticket(1, "long", 4, "running"), ticket(2, "long", 1)), set())
+
+    def test_a_small_long_task_does_not_overtake_a_large_one(self):
+        self.assertEqual(
+            self.admit(ticket(1, "long", 2, "running"), ticket(2, "long", 4),
+                       ticket(3, "long", 2)), set())
+
+    def test_long_tasks_do_not_pass_a_waiting_exclusive_task(self):
+        self.assertEqual(
+            self.admit(ticket(1, "long", 2, "running"), ticket(2, "exclusive", 8),
+                       ticket(3, "long", 2), ticket(4)), {4})
 
     def test_exclusive_waits_for_running_tasks_and_holds_back_later_ones(self):
         self.assertEqual(
