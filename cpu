@@ -15,12 +15,16 @@ import signal
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 TOTAL = int(os.environ.get("CPU_QUEUE_TOTAL") or max(1, (os.cpu_count() or 2) - 2))
 # 放在 /tmp 而不是主目录：AI 工具的沙箱通常只允许写工作目录和 /tmp。
 # 不用 TMPDIR，它在不同会话中可能不同，那样各会话就不在同一个队列里。
 STATE = Path(os.environ.get("CPU_QUEUE_DIR") or "/tmp/cpu-queue-%d" % os.getuid())
+# 升级后，已经在排队的进程仍按旧规则决定自己何时开始。版本不同的排队者互不保留额度，
+# 否则可能为一个自己不肯开始的任务一直空着。
+VERSION = zlib.crc32(Path(__file__).read_bytes())
 POLL = float(os.environ.get("CPU_QUEUE_POLL") or 1)
 DEFAULT = (2, 4)          # 普通任务没有指定核数时，最少和最多用几个核
 LONG_LIMIT = 4            # 全部长时间测试合计最多用的核数
@@ -141,7 +145,7 @@ class Lease:
             os.chmod(self.path, 0o600)
             fcntl.flock(self.file, fcntl.LOCK_EX)
             self.ticket = {
-                "seq": seq, "kind": kind, "min": least, "cpus": cpus,
+                "seq": seq, "version": VERSION, "kind": kind, "min": least, "cpus": cpus,
                 "state": "waiting", "pid": os.getpid(),
                 "since": time.time(), "cwd": os.getcwd(), "command": shlex.join(command)[:200]}
             self.save()
@@ -157,7 +161,8 @@ class Lease:
         with mutex():
             os.utime(self.file.fileno())
             tickets = load()
-            fresh = [t for t in tickets if t["state"] == "running" or t["age"] < STALE]
+            fresh = [t for t in tickets if t["state"] == "running"
+                     or t.get("version") == VERSION and t["age"] < STALE]
             granted = admit(fresh, TOTAL, read_number("turn")).get(self.ticket["seq"])
             if granted is None:
                 return tickets

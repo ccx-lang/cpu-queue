@@ -266,6 +266,19 @@ class Processes(unittest.TestCase):
         go.unlink()
         self.assertEqual(self.run_tool("run", "--max-wait", "15", "--", "true")[0], 0)
 
+    def test_waiting_task_of_another_version_does_not_block_the_queue(self):
+        other = self.root / "cpu-other"
+        # 另一个版本从不认为自己可以开始，但仍在排队和轮询。
+        other.write_text(TOOL.read_text().replace(
+            "def admit(tickets, total, turn):\n",
+            "def admit(tickets, total, turn):\n    return {}\n", 1))
+        old = subprocess.Popen([sys.executable, str(other), "run", "--cpus", "8", "--", "true"],
+                               env=self.env, text=True, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, start_new_session=True)
+        self.addCleanup(self.finish, old)
+        self.wait_for(self.queued(1), "other version is not queued")
+        self.assertEqual(self.run_tool("run", "--max-wait", "5", "--", "true")[0], 0)
+
     def test_terminate_reaches_the_command(self):
         process, up, _ = self.hold("a")
         self.wait_for(up.exists, "command did not start")
