@@ -338,14 +338,36 @@ def status():
     return 0
 
 
+EXAMPLES = """\
+例子：
+  cpu run -- cargo test                     编译、普通测试，默认 4 核
+  cpu run --cpus 6 -- make check            指定核数
+  cpu run --long -- cargo mutants           长时间测试，低优先级
+  cpu run --exclusive -- make performance   性能测量，独占
+  FOO=1 cpu run -- cargo test               环境变量写在 cpu 前面
+  cpu run -- sh -c 'make && make check'     多条命令用 sh -c 包起来
+  cpu status                                查看正在运行和排队的任务
+
+查看文件、git 和几秒内结束的命令不需要排队。
+命令的 stdin、stdout、stderr 和退出状态原样传递，排队提示写到 stderr，以 cpu: 开头。
+
+cpu 自己的退出状态：
+  2         参数有误，命令没有运行
+  75        没有排到，或没有等到 CPU 空闲，命令没有运行，可以稍后重试
+  126, 127  命令无法执行或不存在
+"""
+
+
 def main():
-    parser = argparse.ArgumentParser(prog="cpu", description="让编译和测试排队使用 CPU")
+    layout = {"formatter_class": argparse.RawDescriptionHelpFormatter, "epilog": EXAMPLES}
+    parser = argparse.ArgumentParser(
+        prog="cpu", description="让编译和测试排队使用 CPU", **layout)
     commands = parser.add_subparsers(dest="action", required=True)
-    runner = commands.add_parser("run", help="排队，拿到额度后运行命令")
+    runner = commands.add_parser("run", help="排队，拿到额度后运行命令", **layout)
     kinds = runner.add_mutually_exclusive_group()
     kinds.add_argument("--long", action="store_true", help="长时间测试：同时只运行一个，低优先级")
     kinds.add_argument("--exclusive", action="store_true", help="性能测量：独占，等 CPU 空闲后运行")
-    runner.add_argument("--cpus", type=int, help="核数，普通任务默认 4，长时间测试默认 2")
+    runner.add_argument("--cpus", type=int, metavar="核数", help="普通任务默认 4，长时间测试默认 2，最多 4")
     runner.add_argument("--max-wait", type=float, metavar="秒",
                         help="最多排队多久，到时不运行命令，退出状态 75")
     runner.add_argument("--idle", type=float, default=60, metavar="百分比",

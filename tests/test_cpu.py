@@ -130,6 +130,13 @@ class Processes(unittest.TestCase):
         code, out, _ = self.run_tool("run", "--", "sh", "-c", "echo $CARGO_BUILD_JOBS; exit 7")
         self.assertEqual((code, out), (7, "4\n"))
 
+    def test_help_explains_usage_and_exit_status(self):
+        for arguments in (["--help"], ["run", "--help"]):
+            code, out, _ = self.run_tool(*arguments)
+            self.assertEqual(code, 0)
+            for text in ("cpu run -- cargo test", "--exclusive", "75"):
+                self.assertIn(text, out)
+
     def test_missing_command_reports_127_and_releases(self):
         self.assertEqual(self.run_tool("run", "--", "/no/such/command")[0], 127)
         self.assertIn("没有任务", self.run_tool("status")[1])
