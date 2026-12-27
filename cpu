@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""cpu：让同一台机器上的编译和测试排队使用 CPU。
+
+每个任务在状态目录中有一张票，任务存活期间持有票文件的 flock。进程结束时系统自动释放锁，
+所以不需要常驻进程，也不需要手动归还。所有读写都在 mutex 文件的锁内进行。
+"""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TOTAL = int(os.environ.get("CPU_QUEUE_TOTAL") or max(1, (os.cpu_count() or 2) - 2))
+STATE = Path(os.environ.get("CPU_QUEUE_DIR") or Path.home() / ".local/state/cpu-queue")
+POLL = float(os.environ.get("CPU_QUEUE_POLL") or 1)
+LONG_LIMIT = 4            # 长时间测试最多用的核数
+STALE = float(os.environ.get("CPU_QUEUE_STALE") or 30)  # 排队者超过这么多秒没有轮询（例如被挂起），暂时不为它保留额度
+REPEAT = 60               # 排队时重复提示的间隔
+REMIND = {"normal": 30 * 60, "long": 30 * 60, "exclusive": 60 * 60}
+NICE = {"normal": 5, "long": 10, "exclusive": 0}
+NAMES = {"normal": "普通", "long": "长测试", "exclusive": "独占"}
+# 只列默认会用满全部核的工具。make 默认串行，设置 MAKEFLAGS 反而会让它并行，所以不设。
+LIMITED = ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS", "GOMAXPROCS")
+BUSY = 75                 # EX_TEMPFAIL：没有运行命令，可以稍后重试
+
+
+def say(message):
+    print("cpu: " + message, file=sys.stderr, flush=True)
+
+
+# ---- 放行规则 ----
+
+def admit(tickets, total, turn):
+    """返回现在可以开始的票号。turn 之前入队的非独占任务排在下一个独占任务之前。"""
+    running = [t for t in tickets if t["state"] == "running"]
+    if any(t["kind"] == "exclusive" for t in running):
+        return set()
+    free = total - sum(t["cpus"] for t in running)
+    long_running = any(t["kind"] == "long" for t in running)
+    waiting = sorted(
+        (t for t in tickets if t["state"] == "waiting"),
+        key=lambda t: (t["kind"] == "exclusive" or t["seq"] >= turn, t["seq"]))
+    admitted = set()
+    for t in waiting:
+        if t["kind"] == "exclusive":
+            if not running and not admitted:
+                return {t["seq"]}
+            if long_running:
+                continue  # 长测试可能还要跑很久，这段时间不让其余的核闲着
+            break
+        if t["kind"] == "long" and long_running:
+            continue
+        if t["cpus"] > free:
+            break  # 后面的小任务不插队，否则大任务可能一直等不到
+        admitted.add(t["seq"])
+        free -= t["cpus"]
+        long_running = long_running or t["kind"] == "long"
+    return admitted
+
+
+# ---- 状态目录 ----
+
+@contextlib.contextmanager
+def mutex():
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(STATE / "mutex", "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def read_number(name):
+    try:
+        return int((STATE / name).read_text())
+    except (FileNotFoundError, ValueError):
+        return 0
+
+
+def write_number(name, value):
+    temporary = STATE / (name + ".new")
+    temporary.write_text(str(value))
+    temporary.replace(STATE / name)
+
+
+def discard(path, ticket):
+    """删除一张票。独占任务结束时，让已经在排队的其他任务先走一批。"""
+    if ticket and ticket["kind"] == "exclusive" and ticket["state"] == "running":
+        write_number("turn", read_number("next"))
+    with contextlib.suppress(FileNotFoundError):
+        path.unlink()
+
+
+def load():
+    """读出所有存活的票，清理持有者已经退出的票。必须在 mutex 内调用。"""
+    tickets = []
+    for path in STATE.glob("*.ticket"):
+        with open(path) as handle:
+            try:
+                ticket = json.load(handle)
+            except ValueError:
+                ticket = None
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if ticket:
+                    ticket["age"] = time.time() - os.fstat(handle.fileno()).st_mtime
+                    tickets.append(ticket)
+                continue
+            discard(path, ticket)
+    return sorted(tickets, key=lambda t: t["seq"])
+
+
+class Lease:
+    def __init__(self, kind, cpus, command):
+        with mutex():
+            seq = max([read_number("next"), 1] + [t["seq"] + 1 for t in load()])
+            write_number("next", seq + 1)
+            self.path = STATE / ("%d.ticket" % seq)
+            self.file = open(self.path, "w")
+            os.chmod(self.path, 0o600)
+            fcntl.flock(self.file, fcntl.LOCK_EX)
+            self.ticket = {
+                "seq": seq, "kind": kind, "cpus": cpus, "state": "waiting", "pid": os.getpid(),
+                "since": time.time(), "cwd": os.getcwd(), "command": shlex.join(command)[:200]}
+            self.save()
+
+    def save(self):
+        self.file.seek(0)
+        self.file.truncate()
+        json.dump(self.ticket, self.file)
+        self.file.flush()
+
+    def try_start(self):
+        """能开始就标为运行中并返回 None，否则返回当前的全部票。"""
+        with mutex():
+            os.utime(self.file.fileno())
+            tickets = load()
+            fresh = [t for t in tickets if t["state"] == "running" or t["age"] < STALE]
+            if self.ticket["seq"] not in admit(fresh, TOTAL, read_number("turn")):
+                return tickets
+            self.ticket.update(state="running", since=time.time())
+            self.save()
+            return None
+
+    def release(self):
+        with mutex():
+            discard(self.path, self.ticket)
+            # 显式解锁对继承了描述符的后台进程同样有效，它们不会继续占着额度。
+            fcntl.flock(self.file, fcntl.LOCK_UN)
+        self.file.close()
+
+
+# ---- 运行命令 ----
+
+def limited_environment(environment, kind, cpus):
+    result = dict(environment)
+    result["CPU_QUEUE_CPUS"] = str(cpus)
+    if kind != "exclusive":
+        for name in LIMITED:
+            current = result.get(name, "")
+            if not (current.isdigit() and 0 < int(current) <= cpus):
+                result[name] = str(cpus)
+    return result
+
+
+def parse_idle(text):
+    return float(re.findall(r"([\d.]+)% idle", text)[-1])
+
+
+def idle_percent():
+    fixed = os.environ.get("CPU_QUEUE_TEST_IDLE")
+    if fixed:
+        time.sleep(POLL)
+        return float(fixed)
+    # 第一个样本是开机以来的平均值，第二个才是最近 2 秒。
+    return parse_idle(subprocess.run(
+        ["top", "-l", "2", "-n", "0", "-s", "2"], check=True, text=True,
+        stdout=subprocess.PIPE).stdout)
+
+
+def wait_until_idle(wanted, limit):
+    deadline, good = time.monotonic() + limit, 0
+    while True:
+        idle = idle_percent()
+        good = good + 1 if idle >= wanted else 0
+        if good == 2:
+            return True
+        if time.monotonic() >= deadline:
+            say("独占任务没有运行：等了 %.0f 秒，CPU 空闲仍只有 %.0f%%，需要 %.0f%%。"
+                "有没经过 cpu run 的程序在占用 CPU，请稍后重试。" % (limit, idle, wanted))
+            return False
+
+
+def duration(seconds):
+    return "%d 分钟" % (seconds // 60) if seconds >= 60 else "%d 秒" % max(0, seconds)
+
+
+def describe(ticket):
+    return "#%d %s %d 核 %s %s  [%s]  %s" % (
+        ticket["seq"], NAMES[ticket["kind"]], ticket["cpus"],
+        "已运行" if ticket["state"] == "running" else "已排队",
+        duration(time.time() - ticket["since"]), Path(ticket["cwd"]).name, ticket["command"][:80])
+
+
+def wait_for_turn(lease, max_wait):
+    started, told = time.monotonic(), None
+    while True:
+        tickets = lease.try_start()
+        if tickets is None:
+            if told is not None:
+                say("排到了，开始运行。")
+            return True
+        now = time.monotonic()
+        if max_wait is not None and now - started >= max_wait:
+            say("等了 %s 还没有排到，命令没有运行，请稍后重试。" % duration(now - started))
+            return False
+        if told is None or now - told >= REPEAT:
+            told = now
+            running = [describe(t) for t in tickets if t["state"] == "running"]
+            ahead = sum(t["state"] == "waiting" and t["seq"] < lease.ticket["seq"]
+                        for t in tickets)
+            say("正在排队，前面还有 %d 个，命令尚未启动。正在运行：%s"
+                % (ahead, "；".join(running) or "无"))
+        time.sleep(POLL)
+
+
+def execute(command, kind, environment, fds=()):
+    """运行命令并返回它的退出状态，把终止信号转交给它。"""
+    child = None
+
+    def forward(number, _frame):
+        # 终端按 Ctrl-C 时，命令自己也会收到 SIGINT，不重复发送。
+        if child and not (number == signal.SIGINT and sys.stdin and sys.stdin.isatty()):
+            child.send_signal(number)
+
+    handled = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    # 启动期间先挡住信号，避免命令已经启动、child 还没有赋值时丢失信号。
+    signal.pthread_sigmask(signal.SIG_BLOCK, handled)
+
+    def prepare():
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, handled)
+        os.nice(NICE[kind])
+
+    previous = {number: signal.signal(number, forward) for number in handled}
+    try:
+        try:
+            child = subprocess.Popen(command, env=environment, pass_fds=fds, preexec_fn=prepare)
+        except OSError as error:
+            say("无法运行 %s：%s" % (command[0], error.strerror))
+            return 127 if isinstance(error, FileNotFoundError) else 126
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, handled)
+        while True:
+            try:
+                code = child.wait(REMIND[kind])
+                return 128 - code if code < 0 else code
+            except subprocess.TimeoutExpired:
+                say("命令已经又运行了 %s，其他任务可能在等。长时间的测试请拆成几段。"
+                    % duration(REMIND[kind]))
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def current_lease():
+    """在另一个 cpu run 里面时返回外层的票。变量泄漏到外面、票已失效时返回 None。"""
+    wanted = os.environ.get("CPU_QUEUE_TICKET")
+    if not wanted:
+        return None
+    with mutex():
+        return next((t for t in load()
+                     if str(t["seq"]) == wanted and t["state"] == "running"), None)
+
+
+def stop(number, _frame):
+    raise SystemExit(128 + number)
+
+
+def run(options, parser):
+    command = options.command[1:] if options.command[:1] == ["--"] else options.command
+    if not command:
+        parser.error("缺少要运行的命令，例如 cpu run -- cargo test")
+    kind = "exclusive" if options.exclusive else "long" if options.long else "normal"
+    if kind == "exclusive":
+        if options.cpus is not None:
+            parser.error("--exclusive 使用全部额度，不能再指定 --cpus")
+        cpus = TOTAL
+    else:
+        limit = min(TOTAL, LONG_LIMIT) if kind == "long" else TOTAL
+        cpus = options.cpus if options.cpus is not None else min(2 if kind == "long" else 4, limit)
+        if not 1 <= cpus <= limit:
+            parser.error("--cpus 必须在 1 到 %d 之间" % limit)
+
+    outer = current_lease()
+    if outer:
+        # 外层已经拿到额度，再排队会自己等自己。
+        if kind == "exclusive" and outer["kind"] != "exclusive":
+            parser.error("外层的 cpu run 不是独占任务，里面不能再申请独占")
+        cpus = min(cpus, outer["cpus"])
+        return execute(command, outer["kind"] if outer["kind"] == "exclusive" else kind,
+                       limited_environment(os.environ, outer["kind"], cpus))
+
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(number, stop)
+    lease = Lease(kind, cpus, command)
+    try:
+        if not wait_for_turn(lease, options.max_wait):
+            return BUSY
+        if kind == "exclusive" and not wait_until_idle(options.idle, options.idle_wait):
+            return BUSY
+        environment = limited_environment(os.environ, kind, cpus)
+        environment["CPU_QUEUE_TICKET"] = str(lease.ticket["seq"])
+        # 命令继承票的锁：cpu 自己被强制结束时，额度仍保留到命令退出。
+        return execute(command, kind, environment, (lease.file.fileno(),))
+    finally:
+        lease.release()
+
+
+def status():
+    with mutex():
+        tickets = load()
+    running = [t for t in tickets if t["state"] == "running"]
+    print("额度 %d 核，已用 %d 核" % (TOTAL, sum(t["cpus"] for t in running)))
+    for title, group in (("运行", running),
+                         ("排队", [t for t in tickets if t["state"] == "waiting"])):
+        for ticket in group:
+            late = (ticket["state"] == "running"
+                    and time.time() - ticket["since"] > REMIND[ticket["kind"]])
+            print("%s  %s%s" % (title, describe(ticket), "  （超时）" if late else ""))
+    if not tickets:
+        print("没有任务")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="cpu", description="让编译和测试排队使用 CPU")
+    commands = parser.add_subparsers(dest="action", required=True)
+    runner = commands.add_parser("run", help="排队，拿到额度后运行命令")
+    kinds = runner.add_mutually_exclusive_group()
+    kinds.add_argument("--long", action="store_true", help="长时间测试：同时只运行一个，低优先级")
+    kinds.add_argument("--exclusive", action="store_true", help="性能测量：独占，等 CPU 空闲后运行")
+    runner.add_argument("--cpus", type=int, help="核数，普通任务默认 4，长时间测试默认 2")
+    runner.add_argument("--max-wait", type=float, metavar="秒",
+                        help="最多排队多久，到时不运行命令，退出状态 75")
+    runner.add_argument("--idle", type=float, default=60, metavar="百分比",
+                        help="独占任务开始前需要的 CPU 空闲率，默认 60")
+    runner.add_argument("--idle-wait", type=float, default=600, metavar="秒",
+                        help="独占任务最多等多久空闲，默认 600，到时退出状态 75")
+    runner.add_argument("command", nargs=argparse.REMAINDER, help="-- 后面写要运行的命令")
+    commands.add_parser("status", help="查看正在运行和排队的任务")
+    options = parser.parse_args()
+    return status() if options.action == "status" else run(options, runner)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
