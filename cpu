@@ -6,10 +6,10 @@
 """
 import argparse
 import contextlib
+import ctypes
 import fcntl
 import json
 import os
-import re
 import shlex
 import signal
 import subprocess
@@ -18,7 +18,9 @@ import time
 from pathlib import Path
 
 TOTAL = int(os.environ.get("CPU_QUEUE_TOTAL") or max(1, (os.cpu_count() or 2) - 2))
-STATE = Path(os.environ.get("CPU_QUEUE_DIR") or Path.home() / ".local/state/cpu-queue")
+# 放在 /tmp 而不是主目录：AI 工具的沙箱通常只允许写工作目录和 /tmp。
+# 不用 TMPDIR，它在不同会话中可能不同，那样各会话就不在同一个队列里。
+STATE = Path(os.environ.get("CPU_QUEUE_DIR") or "/tmp/cpu-queue-%d" % os.getuid())
 POLL = float(os.environ.get("CPU_QUEUE_POLL") or 1)
 LONG_LIMIT = 4            # 长时间测试最多用的核数
 STALE = float(os.environ.get("CPU_QUEUE_STALE") or 30)  # 排队者超过这么多秒没有轮询（例如被挂起），暂时不为它保留额度
@@ -28,6 +30,7 @@ NICE = {"normal": 5, "long": 10, "exclusive": 0}
 NAMES = {"normal": "普通", "long": "长测试", "exclusive": "独占"}
 # 只列默认会用满全部核的工具。make 默认串行，设置 MAKEFLAGS 反而会让它并行，所以不设。
 LIMITED = ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS", "GOMAXPROCS")
+UNAVAILABLE = 73          # EX_CANTCREAT：状态目录不可写，没有运行命令
 BUSY = 75                 # EX_TEMPFAIL：没有运行命令，可以稍后重试
 
 
@@ -69,8 +72,16 @@ def admit(tickets, total, turn):
 
 @contextlib.contextmanager
 def mutex():
-    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(STATE / "mutex", "a") as handle:
+    try:
+        STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if STATE.stat().st_uid != os.getuid():
+            raise PermissionError(1, "目录属于其他用户")
+        handle = open(STATE / "mutex", "a")
+    except OSError as error:
+        say("无法写入状态目录 %s（%s），命令没有运行。如果在沙箱中，请允许写这个目录。"
+            % (STATE, error.strerror))
+        raise SystemExit(UNAVAILABLE)
+    with handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
 
@@ -169,8 +180,21 @@ def limited_environment(environment, kind, cpus):
     return result
 
 
-def parse_idle(text):
-    return float(re.findall(r"([\d.]+)% idle", text)[-1])
+def cpu_ticks():
+    """整机从开机起的 user、system、idle、nice 计数。不用 top，沙箱不允许运行它。"""
+    system = ctypes.CDLL(None)
+    system.mach_host_self.restype = ctypes.c_uint
+    ticks, count = (ctypes.c_uint * 4)(), ctypes.c_uint(4)
+    result = system.host_statistics(
+        ctypes.c_uint(system.mach_host_self()), 3, ticks, ctypes.byref(count))
+    if result:
+        raise OSError(result, "无法读取 CPU 计数")
+    return list(ticks)
+
+
+def idle_share(before, after):
+    used = [(b - a) % 2**32 for a, b in zip(before, after)]  # 计数是 32 位，会回绕
+    return 100 * used[2] / max(1, sum(used))
 
 
 def idle_percent():
@@ -178,10 +202,9 @@ def idle_percent():
     if fixed:
         time.sleep(POLL)
         return float(fixed)
-    # 第一个样本是开机以来的平均值，第二个才是最近 2 秒。
-    return parse_idle(subprocess.run(
-        ["top", "-l", "2", "-n", "0", "-s", "2"], check=True, text=True,
-        stdout=subprocess.PIPE).stdout)
+    before = cpu_ticks()
+    time.sleep(2)
+    return idle_share(before, cpu_ticks())
 
 
 def wait_until_idle(wanted, limit):
@@ -245,7 +268,8 @@ def execute(command, kind, environment, fds=()):
 
     def prepare():
         signal.pthread_sigmask(signal.SIG_UNBLOCK, handled)
-        os.nice(NICE[kind])
+        with contextlib.suppress(OSError):  # 沙箱可能不允许调整优先级
+            os.nice(NICE[kind])
 
     previous = {number: signal.signal(number, forward) for number in handled}
     try:
@@ -353,6 +377,7 @@ EXAMPLES = """\
 
 cpu 自己的退出状态：
   2         参数有误，命令没有运行
+  73        状态目录不可写，命令没有运行，重试没有用
   75        没有排到，或没有等到 CPU 空闲，命令没有运行，可以稍后重试
   126, 127  命令无法执行或不存在
 """

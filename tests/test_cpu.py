@@ -77,10 +77,17 @@ class Limits(unittest.TestCase):
     def test_exclusive_keeps_the_environment_of_the_measurement(self):
         self.assertNotIn("CARGO_BUILD_JOBS", cpu.limited_environment({}, "exclusive", 8))
 
-    def test_idle_is_read_from_the_last_sample(self):
-        text = ("CPU usage: 1.0% user, 2.0% sys, 97.0% idle \n"
-                "CPU usage: 60.5% user, 30.0% sys, 9.5% idle \n")
-        self.assertEqual(cpu.parse_idle(text), 9.5)
+    def test_idle_share_survives_counter_wraparound(self):
+        self.assertEqual(cpu.idle_share([0, 0, 0, 0], [30, 20, 50, 0]), 50)
+        self.assertEqual(cpu.idle_share([0, 0, 2**32 - 10, 0], [60, 0, 30, 0]), 40)
+
+    @unittest.skipUnless(sys.platform == "darwin", "reads Darwin counters")
+    def test_real_counters_advance(self):
+        before = cpu.cpu_ticks()
+        time.sleep(1.5)
+        after = cpu.cpu_ticks()
+        self.assertGreater(sum(after), sum(before))
+        self.assertTrue(0 <= cpu.idle_share(before, after) <= 100)
 
 
 class Processes(unittest.TestCase):
@@ -136,6 +143,15 @@ class Processes(unittest.TestCase):
             self.assertEqual(code, 0)
             for text in ("cpu run -- cargo test", "--exclusive", "75"):
                 self.assertIn(text, out)
+
+    def test_unwritable_state_is_explained(self):
+        blocked = self.root / "blocked"
+        blocked.mkdir(mode=0o500)
+        code, out, err = self.run_tool("run", "--", "echo", "ran",
+                                       env={"CPU_QUEUE_DIR": str(blocked / "state")})
+        self.assertEqual((code, out), (73, ""))
+        self.assertIn("状态目录", err)
+        self.assertNotIn("Traceback", err)
 
     def test_missing_command_reports_127_and_releases(self):
         self.assertEqual(self.run_tool("run", "--", "/no/such/command")[0], 127)
