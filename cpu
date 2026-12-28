@@ -389,7 +389,7 @@ EXAMPLES = """\
 例子：
   cpu run -- cargo test                     编译、普通测试，按空余用 2 到 4 核
   cpu run --cpus 6 -- make check            指定核数
-  cpu run --long -- cargo mutants           长时间测试，低优先级
+  cpu run --long -- cargo mutants           预计超过 30 分钟的测试，低优先级
   cpu run --exclusive -- make performance   性能测量，独占
   FOO=1 cpu run -- cargo test               环境变量写在 cpu 前面
   cpu run -- sh -c 'make && make check'     多条命令用 sh -c 包起来
@@ -402,6 +402,10 @@ EXAMPLES = """\
   cargo、nextest 和 Go 的并行数会自动限制，不用再写。make、ninja、pytest 等要自己传入，
   外面用单引号，避免变量在 cpu 运行之前就被当前 shell 展开。
   没有写 --cpus 时可能分到 2 到 4 核，所以不要写死 -j4。
+
+长短怎样区分：
+  预计超过 30 分钟才加 --long，其余都是普通任务。不知道多久时先当普通任务运行，
+  实际超过 30 分钟，下次再加 --long。
 
 查看文件、git 和几秒内结束的命令不需要排队。
 命令的 stdin、stdout、stderr 和退出状态原样传递，排队提示写到 stderr，以 cpu: 开头。
@@ -421,7 +425,7 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     runner = commands.add_parser("run", help="排队，拿到额度后运行命令", **layout)
     kinds = runner.add_mutually_exclusive_group()
-    kinds.add_argument("--long", action="store_true", help="长时间测试：合计最多用 6 核，低优先级")
+    kinds.add_argument("--long", action="store_true", help="预计超过 30 分钟的测试：合计最多用 6 核，低优先级")
     kinds.add_argument("--exclusive", action="store_true", help="性能测量：独占，等 CPU 空闲后运行")
     runner.add_argument("--cpus", type=int, metavar="核数", help="普通任务：固定核数，不写时按空余用 2 到 4。"
                              "长时间测试：上限，有 2 核就开始，不写时用 2，最多 4")
