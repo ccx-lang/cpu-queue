@@ -238,6 +238,18 @@ def duration(seconds):
     return "%d 分钟" % (seconds // 60) if seconds >= 60 else "%d 秒" % max(0, seconds)
 
 
+def summary(kind, cpus, seconds, code):
+    """命令结束后的一行说明，供下次估计时长、决定要不要加 --long。"""
+    text = "命令运行了 %s（%s，%d 核，不含排队），退出状态 %d。" % (
+        duration(seconds), NAMES[kind], cpus, code)
+    limit = REMIND["long"]
+    if kind == "normal" and seconds > limit:
+        text += "超过 %s，下次请加 --long。" % duration(limit)
+    elif kind == "long" and seconds < limit and code == 0:  # 失败的运行可能提前结束，不作依据
+        text += "不到 %s，下次不用加 --long。" % duration(limit)
+    return text
+
+
 def describe(ticket):
     least = ticket.get("min", ticket["cpus"])
     cores = "%d" % least if least == ticket["cpus"] else "%d-%d" % (least, ticket["cpus"])
@@ -364,7 +376,11 @@ def run(options, parser):
         environment = limited_environment(os.environ, kind, lease.ticket["cpus"])
         environment["CPU_QUEUE_TICKET"] = str(lease.ticket["seq"])
         # 命令继承票的锁：cpu 自己被强制结束时，额度仍保留到命令退出。
-        return execute(command, kind, environment, (lease.file.fileno(),))
+        started = time.monotonic()
+        code = execute(command, kind, environment, (lease.file.fileno(),))
+        if code not in (126, 127):  # 命令没有运行起来
+            say(summary(kind, lease.ticket["cpus"], time.monotonic() - started, code))
+        return code
     finally:
         lease.release()
 
@@ -406,6 +422,7 @@ EXAMPLES = """\
 长短怎样区分：
   预计超过 30 分钟才加 --long，其余都是普通任务。不知道多久时先当普通任务运行，
   实际超过 30 分钟，下次再加 --long。
+  命令结束时会在 stderr 显示这次运行了多久，用来估计下次的时长。
 
 查看文件、git 和几秒内结束的命令不需要排队。
 命令的 stdin、stdout、stderr 和退出状态原样传递，排队提示写到 stderr，以 cpu: 开头。

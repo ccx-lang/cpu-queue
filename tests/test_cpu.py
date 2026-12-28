@@ -94,6 +94,21 @@ class Admission(unittest.TestCase):
         self.assertEqual(self.admit(tickets[0], tickets[2], turn=5), {2})
 
 
+class Summary(unittest.TestCase):
+    def test_reports_duration_kind_cores_and_status(self):
+        self.assertEqual(cpu.summary("normal", 4, 754, 1),
+                         "命令运行了 12 分钟（普通，4 核，不含排队），退出状态 1。")
+
+    def test_corrects_the_kind_for_the_next_run(self):
+        advice = "超过 30 分钟，下次请加 --long。"
+        self.assertIn(advice, cpu.summary("normal", 4, 1801, 1))
+        self.assertNotIn("下次", cpu.summary("normal", 4, 1800, 0))
+        self.assertNotIn("下次", cpu.summary("long", 4, 1801, 0))
+        self.assertIn("不到 30 分钟，下次不用加 --long。", cpu.summary("long", 4, 700, 0))
+        self.assertNotIn("下次", cpu.summary("long", 4, 700, 1))  # 失败的运行可能提前结束
+        self.assertNotIn("下次", cpu.summary("exclusive", 8, 9000, 0))
+
+
 class Limits(unittest.TestCase):
     def test_parallelism_is_limited(self):
         env = cpu.limited_environment({}, "normal", 4)
@@ -167,6 +182,23 @@ class Processes(unittest.TestCase):
     def test_output_and_exit_status_pass_through(self):
         code, out, _ = self.run_tool("run", "--", "sh", "-c", "echo $CARGO_BUILD_JOBS; exit 7")
         self.assertEqual((code, out), (7, "4\n"))
+
+    def test_duration_is_reported_once_on_stderr(self):
+        nested = [sys.executable, str(TOOL), "run", "--", "sh", "-c", "sleep 1.1; exit 3"]
+        code, out, err = self.run_tool("run", "--", *nested)
+        self.assertEqual((code, out), (3, ""))
+        self.assertEqual(err, "cpu: 命令运行了 1 秒（普通，4 核，不含排队），退出状态 3。\n")
+
+    def test_reported_duration_excludes_waiting(self):
+        _, up, go = self.hold("a", "--cpus", "8")
+        self.wait_for(up.exists, "holder did not start")
+        second = self.start("run", "--", "true")
+        self.wait_for(lambda: "排队" in self.run_tool("status")[1], "second is not queued")
+        time.sleep(2)
+        go.unlink()
+        _, err = second.communicate(timeout=30)
+        self.assertIn("排到了", err)
+        self.assertIn("命令运行了 0 秒", err)
 
     def test_help_explains_usage_and_exit_status(self):
         for arguments in (["--help"], ["run", "--help"]):
