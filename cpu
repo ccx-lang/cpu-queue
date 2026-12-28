@@ -65,15 +65,17 @@ def admit(tickets, total, turn):
                 long_free = 0  # 不再放行新的长测试，否则独占任务可能一直等不到
                 continue  # 正在跑的长测试可能还要很久，这段时间不让其余的核闲着
             break
-        if t["kind"] == "long" and t["cpus"] > long_free:
+        least = t.get("min", t["cpus"])
+        if t["kind"] == "long" and least > long_free:
             long_free = 0  # 后面的长测试也不插队
             continue
-        if t.get("min", t["cpus"]) > free:
+        if least > free:
             break  # 后面的小任务不插队，否则大任务可能一直等不到
-        admitted[t["seq"]] = min(t["cpus"], free)
-        free -= admitted[t["seq"]]
+        granted = min(t["cpus"], free, long_free if t["kind"] == "long" else free)
+        admitted[t["seq"]] = granted
+        free -= granted
         if t["kind"] == "long":
-            long_free -= t["cpus"]
+            long_free -= granted
     return admitted
 
 
@@ -331,10 +333,12 @@ def run(options, parser):
         least = cpus = TOTAL
     else:
         limit = min(TOTAL, LONG_LIMIT) if kind == "long" else TOTAL
-        if options.cpus is not None:
+        if kind == "long":
+            # 正在跑的长测试可能还要很久，所以有 2 核就开始，不等凑满指定的核数。
+            cpus = min(2, limit) if options.cpus is None else options.cpus
+            least = min(2, cpus)
+        elif options.cpus is not None:
             least = cpus = options.cpus
-        elif kind == "long":
-            least = cpus = min(2, limit)
         else:
             least, cpus = (min(n, limit) for n in DEFAULT)
         if not 1 <= cpus <= limit:
@@ -375,7 +379,7 @@ def status():
         for ticket in group:
             late = (ticket["state"] == "running"
                     and time.time() - ticket["since"] > REMIND[ticket["kind"]])
-            print("%s  %s%s" % (title, describe(ticket), "  （超时）" if late else ""))
+            print("%s  %s%s" % (title, describe(ticket), "  （时间较长，仍在运行）" if late else ""))
     if not tickets:
         print("没有任务")
     return 0
@@ -419,7 +423,8 @@ def main():
     kinds = runner.add_mutually_exclusive_group()
     kinds.add_argument("--long", action="store_true", help="长时间测试：合计最多用 6 核，低优先级")
     kinds.add_argument("--exclusive", action="store_true", help="性能测量：独占，等 CPU 空闲后运行")
-    runner.add_argument("--cpus", type=int, metavar="核数", help="固定核数，不写时普通任务按空余用 2 到 4，长时间测试用 2，最多 4")
+    runner.add_argument("--cpus", type=int, metavar="核数", help="普通任务：固定核数，不写时按空余用 2 到 4。"
+                             "长时间测试：上限，有 2 核就开始，不写时用 2，最多 4")
     runner.add_argument("--max-wait", type=float, metavar="秒",
                         help="最多排队多久，到时不运行命令，退出状态 75")
     runner.add_argument("--idle", type=float, default=60, metavar="百分比",

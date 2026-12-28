@@ -56,6 +56,13 @@ class Admission(unittest.TestCase):
                        ticket(4, "long", 2), ticket(5, cpus=2)), {2, 3, 5})
         self.assertEqual(self.admit(ticket(1, "long", 4, "running"), ticket(2, "long", 3)), set())
 
+    def test_a_flexible_long_task_starts_beside_a_running_one(self):
+        running = ticket(1, "long", 4, "running")
+        second, third = (dict(ticket(seq, "long", 4), min=2) for seq in (2, 3))
+        self.assertEqual(cpu.admit([running, second, third], 8, 0), {2: 2})
+        self.assertEqual(cpu.admit([second, third], 8, 0), {2: 4, 3: 2})
+        self.assertEqual(cpu.admit([running, ticket(4, cpus=3, state="running"), second], 8, 0), {})
+
     def test_a_small_long_task_does_not_overtake_a_large_one(self):
         self.assertEqual(
             self.admit(ticket(1, "long", 4, "running"), ticket(2, "long", 4),
@@ -200,6 +207,14 @@ class Processes(unittest.TestCase):
         self.assertEqual((code, out), (0, "2 2\n"))
         code, _, _ = self.run_tool("run", "--cpus", "4", "--max-wait", "0.3", "--", "true")
         self.assertEqual(code, 75)
+
+    def test_long_task_does_not_wait_for_all_requested_cores(self):
+        _, up, _ = self.hold("a", "--long", "--cpus", "4")
+        self.wait_for(up.exists, "holder did not start")
+        show = "echo $CARGO_BUILD_JOBS $CPU_QUEUE_CPUS"
+        code, out, _ = self.run_tool(
+            "run", "--long", "--cpus", "4", "--max-wait", "10", "--", "sh", "-c", show)
+        self.assertEqual((code, out), (0, "2 2\n"))
 
     def test_max_wait_gives_up_without_running(self):
         _, up, _ = self.hold("a", "--cpus", "8")
